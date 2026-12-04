@@ -1,7 +1,9 @@
 from collections import OrderedDict
+import hashlib
 import logging
 import os
 import platform
+from uuid import uuid4
 
 from django import __version__ as DJANGO_VERSION, forms
 from django.apps import apps
@@ -13,10 +15,12 @@ from django.db import transaction
 from django.db.models import ProtectedError
 from django.db.models.fields.related import ForeignKey, ManyToManyField, RelatedField
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
-from django.http.response import HttpResponseBadRequest
+from django.http.response import HttpResponseBadRequest, HttpResponseNotModified
 from django.shortcuts import get_object_or_404, redirect
 from django.utils.decorators import method_decorator
+from django.utils.http import parse_etags
 from django.views.decorators.gzip import gzip_page
+from django_redis import get_redis_connection
 from drf_spectacular.plumbing import get_relative_url, set_query_parameters
 from drf_spectacular.renderers import OpenApiJsonRenderer
 from drf_spectacular.utils import extend_schema
@@ -679,37 +683,95 @@ class NautobotSpectacularRedocView(APIVersioningGetSchemaURLMixin, SpectacularRe
 
 @method_decorator(gzip_page, name="dispatch")
 class NautobotSpectacularAPIView(SpectacularAPIView):
+    """
+    Serve the OpenAPI schema from the cache, with an ETag derived from the cached document.
+
+    Generating the schema is expensive, so one generated schema, the artifact, is cached and shared by every Nautobot
+    process that uses the same cache. The ETag is the SHA-256 of the artifact as rendered in the requested format.
+    Processes that share the cache therefore return the same ETag for it, and the ETag changes only when the cached
+    document does. A conditional request gets `304 Not Modified` only while the artifact that its ETag names is cached.
+
+    The artifact is replaced after it expires or is deleted. The OpenAPI invalidation signal deletes it, and so does
+    `nautobot-server clear_cache`, which `post_upgrade` runs. Nothing else regenerates it. After a change to settings
+    or Apps that keeps the Nautobot version, the cached schema stays in use until the cache is cleared.
+    """
+
     def _get_schema_response(self, request):
         # version specified as parameter to the view always takes precedence. after
         # that we try to source version through the schema view's own versioning_class.
         version = self.api_version or request.version or self._get_version_parameter(request)
-        cache_key = f"openapi_schema_cache_{version}_{settings.VERSION}"  # Invalidate cache on Nautobot release
-        etag = f'W/"{hash(cache_key)}"'
+        # Use the Redis primary for every key. After an invalidation, a lagging replica
+        # could still return the previous generation and its validator.
+        try:
+            cache_options = {"client": get_redis_connection(write=True)}
+        except NotImplementedError:
+            # The cache backend is not django-redis.
+            cache_options = {}
 
-        # With combined browser cache and backend cache, we have three options:
-        # - cache expired on browser, but Etag is the same (no changes in nautobot) -> 70-100ms response
-        # - cache expired on browser, Etag is different, cache present on backend -> 400-600ms response
-        # - cache expired on browser, Etag is different, no cache on backend -> 3-4s response
+        # Every entry is stored under the current generation. The invalidation signal deletes
+        # `openapi_schema_cache_*`, which includes this key. A rebuild that started before an
+        # invalidation therefore writes to a generation that no later request reads.
+        generation_key = "openapi_schema_cache_generation"
+        generation = cache.get(generation_key, **cache_options)
+        if generation is None:
+            candidate = uuid4().hex
+            if cache.add(generation_key, candidate, timeout=None, **cache_options):
+                generation = candidate
+            else:
+                # Another request created the generation first.
+                generation = cache.get(generation_key, **cache_options)
+                if generation is None:
+                    # It was invalidated again in the meantime. Serve this request uncached, without an ETag.
+                    return super()._get_schema_response(request)
 
-        if_none_match = request.META.get("HTTP_IF_NONE_MATCH", "")
-        if if_none_match == etag:
-            return Response(status=304)
+        cache_key = f"openapi_schema_cache_v2_{version}_{settings.VERSION}_{generation}"
+        artifact_id_key = f"{cache_key}_artifact"
+        artifact_id = cache.get(artifact_id_key, **cache_options)
+        renderer = request.accepted_renderer
+        # `If-None-Match` uses weak comparison: `W/"x"` and `"x"` name the same validator.
+        validators = {tag.removeprefix("W/") for tag in parse_etags(request.headers.get("If-None-Match", ""))}
+        headers = {
+            "Cache-Control": f"max-age={3 * 24 * 60 * 60}, public",
+            "Vary": "Accept, Accept-Encoding",
+        }
 
-        schema = cache.get(cache_key)
-        if not schema:
+        schema = digest = None
+        if artifact_id is not None:
+            schema_key = f"{cache_key}_{artifact_id}"
+            digest = cache.get(f"{schema_key}_{renderer.format}_digest", **cache_options)
+            if digest is not None:
+                etag = f'"{digest}-{renderer.format}"'
+                # Answer 304 only while the artifact that this digest describes is still cached.
+                # `has_key` asks Redis whether it exists and does not transfer the document.
+                if (etag in validators or "*" in validators) and cache.has_key(schema_key, **cache_options):
+                    return HttpResponseNotModified(headers={**headers, "ETag": f"W/{etag}"})
+            schema = cache.get(schema_key, **cache_options)
+
+        cache_values = {}
+        if schema is None:
             generator = self.generator_class(urlconf=self.urlconf, api_version=version, patterns=self.patterns)
             schema = generator.get_schema(request=request, public=self.serve_public)
-            cache.set(cache_key, schema, timeout=60 * 60 * 24 * 7)
+            artifact_id = uuid4().hex
+            schema_key = f"{cache_key}_{artifact_id}"
+            cache_values = {artifact_id_key: artifact_id, schema_key: schema}
+            digest = None
 
-        return Response(
-            data=schema,
-            headers={
-                "Content-Disposition": f'inline; filename="{self._get_filename(request, version)}"',
-                "Cache-Control": f"max-age={3 * 24 * 60 * 60}, public",
-                "ETag": etag,
-                "Vary": "Accept, Accept-Encoding",
-            },
-        )
+        if digest is None:
+            # The validator is the SHA-256 of the artifact as this renderer serializes it by default.
+            # JSON and YAML get separate digests because they can serialize one value differently.
+            # The tag is weak because the response body can differ from that output in indentation
+            # and content coding.
+            digest = hashlib.sha256(renderer.render(schema)).hexdigest()
+            cache_values[f"{schema_key}_{renderer.format}_digest"] = digest
+            cache.set_many(cache_values, timeout=60 * 60 * 24 * 7, **cache_options)
+
+        etag = f'"{digest}-{renderer.format}"'
+        headers["ETag"] = f"W/{etag}"
+        if etag in validators or "*" in validators:
+            return HttpResponseNotModified(headers=headers)
+
+        headers["Content-Disposition"] = f'inline; filename="{self._get_filename(request, version)}"'
+        return Response(data=schema, headers=headers)
 
 
 #
