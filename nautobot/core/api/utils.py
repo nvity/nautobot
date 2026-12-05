@@ -245,10 +245,11 @@ def get_nested_serializer_depth(serializer):
     """
     request = serializer.context.get("request", None)
     # If we do not have a request or request.method is not GET default depth to 0
-    if not request or request.method != "GET" or not hasattr(serializer.Meta, "depth"):
+    if not request or request.method != "GET":
         depth = 0
     else:
-        depth = serializer.Meta.depth
+        # A Nautobot model serializer keeps its depth on the instance; fall back to a depth declared in `Meta`.
+        depth = getattr(serializer, "_depth", getattr(serializer.Meta, "depth", 0))
     return depth
 
 

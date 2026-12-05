@@ -174,9 +174,14 @@ class BaseModelSerializer(OptInFieldsMixin, serializers.HyperlinkedModelSerializ
         self._force_csv = force_csv
 
         super().__init__(*args, **kwargs)
-        # If it is not a Nested Serializer, we should set the depth argument to whatever is in the request's context
+        # The depth of nested serialization for this instance. A nested serializer has a fixed depth, declared in its
+        # `Meta`. Any other serializer takes the depth of the request it serves. The depth is kept on the instance:
+        # `Meta` belongs to the class, and a depth written there is shared by every instance of this serializer.
+        self._depth = getattr(self.Meta, "depth", 0) if self.is_nested else self.context.get("depth", 0)
+        # Keep the depth of the latest instance on the class's `Meta` as well, for code that reads it there.
+        # Nautobot does not use that value to build fields.
         if not self.is_nested:
-            self.Meta.depth = self.context.get("depth", 0)
+            self.Meta.depth = self._depth
 
         # Check if the request is related to CSV export;
         if self._is_csv_request() and self.instance:
@@ -448,6 +453,8 @@ class BaseModelSerializer(OptInFieldsMixin, serializers.HyperlinkedModelSerializ
         """
         Return a two tuple of (cls, kwargs) to build a serializer field with.
         """
+        # DRF passes the depth it read from `Meta`. Use this instance's own depth.
+        nested_depth = getattr(self, "_depth", nested_depth)
         request = self.context.get("request")
         # Make sure that PATCH/POST/PUT method response serializers are consistent
         # with depth of 0

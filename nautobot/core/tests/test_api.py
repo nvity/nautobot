@@ -20,6 +20,7 @@ from django.urls import reverse
 from rest_framework import status
 from rest_framework.exceptions import ParseError
 from rest_framework.relations import ManyRelatedField
+from rest_framework.serializers import BaseSerializer
 from rest_framework.settings import api_settings
 from rest_framework.test import APIRequestFactory, force_authenticate
 import yaml
@@ -1026,6 +1027,38 @@ class InvalidDepthParameterTest(testing.APITestCase):
     def test_depth_within_range_returns_200(self):
         response = self.client.get(f"{self.vlan_group_list_url}?depth=10", **self.header)
         self.assertHttpStatus(response, status.HTTP_200_OK)
+
+
+class SerializerDepthIsolationTest(TestCase):
+    """
+    Test that the `?depth` of a request stays with the serializer instance built for it.
+
+    A depth shared by all instances of a serializer class reaches the OpenAPI schema: an instance that an
+    `extend_schema` declaration creates at import builds its fields during the first schema generation, with
+    whatever depth the class holds at that time.
+    """
+
+    def test_depth_is_not_shared_between_instances(self):
+        """A serializer keeps the depth it was built for when another is built for a different depth."""
+        deep = extras_serializers.NoteSerializer(context={"depth": 1})
+        shallow = extras_serializers.NoteSerializer(context={"depth": 0})
+
+        self.assertIsInstance(deep.fields["user"], BaseSerializer)
+        self.assertNotIsInstance(shallow.fields["user"], BaseSerializer)
+
+    def test_declared_instance_is_not_affected_by_a_later_request(self):
+        """A serializer built without a request, as in a schema declaration, stays at depth 0."""
+        declared = extras_serializers.NoteSerializer(many=True)
+        # A later request to the same serializer with `?depth=1`.
+        extras_serializers.NoteSerializer(context={"depth": 1})
+
+        self.assertNotIsInstance(declared.child.fields["user"], BaseSerializer)
+
+    def test_meta_reports_the_depth_of_the_latest_instance(self):
+        """The depth of the latest instance stays readable on the serializer's `Meta`, for code that reads it there."""
+        extras_serializers.NoteSerializer(context={"depth": 2})
+
+        self.assertEqual(extras_serializers.NoteSerializer.Meta.depth, 2)
 
 
 @override_settings(EXEMPT_VIEW_PERMISSIONS=[])
