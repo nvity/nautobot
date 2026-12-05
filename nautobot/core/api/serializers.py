@@ -555,9 +555,15 @@ class BaseModelSerializer(OptInFieldsMixin, NaturalKeyRepresentationMixin, seria
         self._for_import_export = for_import_export
 
         super().__init__(*args, **kwargs)
-        # If it is not a Nested Serializer, we should set the depth argument to whatever is in the request's context
+        # How deep this instance nests related objects. A nested serializer has a fixed depth, declared in its `Meta`.
+        # Any other serializer uses the `depth` of the request that it serves. The depth is stored on the instance
+        # because `Meta` belongs to the class: a depth written to `Meta` is shared by every instance of this
+        # serializer class.
+        self._depth = getattr(self.Meta, "depth", 0) if self.is_nested else self.context.get("depth", 0)
+        # Also write the depth to `Meta`, as before, for code that reads it there. `Meta.depth` then holds the depth
+        # of the most recently created instance. Nautobot no longer uses it to build fields.
         if not self.is_nested:
-            self.Meta.depth = self.context.get("depth", 0)
+            self.Meta.depth = self._depth
 
         # Check if this is a natural-key export (CSV or JSON/YAML);
         if self._use_natural_keys() and self.instance:
@@ -723,6 +729,9 @@ class BaseModelSerializer(OptInFieldsMixin, NaturalKeyRepresentationMixin, seria
         """
         Return a two tuple of (cls, kwargs) to build a serializer field with.
         """
+        # DRF passes in the depth that it read from `Meta`, which all instances share. Use this instance's depth
+        # instead.
+        nested_depth = getattr(self, "_depth", nested_depth)
         request = self.context.get("request")
         # Make sure that PATCH/POST/PUT method response serializers are consistent
         # with depth of 0
